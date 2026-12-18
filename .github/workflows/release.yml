@@ -1,0 +1,74 @@
+name: Release
+
+# Wydanie = push tagu vX.Y.Z. Tag musi się zgadzać z versionName w app/build.gradle.kts
+# (Półka porównuje tag z wersją zainstalowanej apki).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # Android SDK jest już na runnerze; dociągamy tylko platformę, jeśli jej brakuje.
+      - name: Platforma Android 37.2
+        run: |
+          SM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SM" "platforms;android-37.2" >/dev/null 2>&1 || yes | "$SM" "platforms/android-37.2" >/dev/null 2>&1 || true
+          ls "$ANDROID_HOME/platforms"
+
+      - name: Sprawdź wersję
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          NAME=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
+          TAG="${GITHUB_REF_NAME#v}"
+          echo "versionName=$NAME tag=$TAG"
+          test "$NAME" = "$TAG" || { echo "Tag $GITHUB_REF_NAME nie pasuje do versionName $NAME"; exit 1; }
+
+      - name: Klucz do podpisu
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          mkdir -p keystore
+          echo "$KEYSTORE_BASE64" | base64 -d > keystore/wydatki.jks
+
+      - name: Testy i build
+        env:
+          WYDATKI_KEYSTORE: keystore/wydatki.jks
+          WYDATKI_STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          WYDATKI_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          WYDATKI_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon testReleaseUnitTest assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk wydatki.apk
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --print-certs wydatki.apk | head -3 || true
+
+      - name: Wydanie na GitHubie
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" wydatki.apk \
+            --title "Wydatki $GITHUB_REF_NAME" \
+            --notes-file release-notes.md
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          name: wydatki-apk
+          path: wydatki.apk
